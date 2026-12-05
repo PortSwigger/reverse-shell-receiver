@@ -5,10 +5,14 @@ import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Advanced configuration and builder for dynamic HTTP webhook responses,
@@ -106,6 +110,7 @@ public class WebhookResponseConfig {
     }
 
     public synchronized MockRoute findRouteByPath(String path) {
+        if (path == null) return null;
         for (MockRoute r : mockRoutes) {
             if (r.getPath().equalsIgnoreCase(path)) {
                 return r;
@@ -119,11 +124,101 @@ public class WebhookResponseConfig {
     }
 
     public synchronized void addMockRoute(MockRoute route) {
+        if (route == null) return;
         mockRoutes.add(route);
     }
 
     public synchronized void removeMockRoute(MockRoute route) {
-        mockRoutes.remove(route);
+        if (route == null) return;
+        if (!mockRoutes.remove(route) && route.getPath() != null) {
+            removeMockRouteByPath(route.getPath());
+        }
+    }
+
+    public synchronized boolean removeMockRouteByPath(String path) {
+        if (path == null) return false;
+        Iterator<MockRoute> it = mockRoutes.iterator();
+        while (it.hasNext()) {
+            MockRoute r = it.next();
+            if (r.getPath().equalsIgnoreCase(path.trim())) {
+                it.remove();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public synchronized void clearAndSetMockRoutes(List<MockRoute> routes) {
+        mockRoutes.clear();
+        if (routes != null) {
+            mockRoutes.addAll(routes);
+        }
+    }
+
+    public synchronized String serializeMockRoutes() {
+        if (mockRoutes.isEmpty()) {
+            return "EMPTY";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < mockRoutes.size(); i++) {
+            MockRoute r = mockRoutes.get(i);
+            if (i > 0) sb.append("\n");
+            sb.append(r.isEnabled()).append("|")
+              .append(b64Encode(r.getPath())).append("|")
+              .append(r.getMatchType() != null ? r.getMatchType().name() : MockRoute.MatchType.EXACT.name()).append("|")
+              .append(b64Encode(r.getStatusCode())).append("|")
+              .append(b64Encode(r.getContentType())).append("|")
+              .append(b64Encode(r.getResponseBody())).append("|")
+              .append(b64Encode(r.getRedirectLocation())).append("|")
+              .append(b64Encode(r.getDescription()));
+        }
+        return sb.toString();
+    }
+
+    public synchronized void deserializeMockRoutes(String serialized) {
+        if (serialized == null) {
+            return;
+        }
+        mockRoutes.clear();
+        if ("EMPTY".equals(serialized.trim()) || serialized.trim().isEmpty()) {
+            return;
+        }
+        String[] lines = serialized.split("\n");
+        for (String line : lines) {
+            String trimmed = line.trim();
+            if (trimmed.isEmpty()) continue;
+            String[] parts = trimmed.split("\\|", -1);
+            if (parts.length >= 8) {
+                boolean enabled = Boolean.parseBoolean(parts[0]);
+                String path = b64Decode(parts[1]);
+                MockRoute.MatchType matchType = MockRoute.MatchType.EXACT;
+                try {
+                    matchType = MockRoute.MatchType.valueOf(parts[2]);
+                } catch (IllegalArgumentException ignored) {}
+                String status = b64Decode(parts[3]);
+                String ct = b64Decode(parts[4]);
+                String body = b64Decode(parts[5]);
+                String loc = b64Decode(parts[6]);
+                String desc = b64Decode(parts[7]);
+                MockRoute route = new MockRoute(path, matchType, status, ct, body, loc, desc);
+                route.setEnabled(enabled);
+                mockRoutes.add(route);
+            }
+        }
+    }
+
+    private static String b64Encode(String val) {
+        String safe = val != null ? val : "";
+        return Base64.getEncoder().encodeToString(safe.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static String b64Decode(String b64) {
+        if (b64 == null || b64.isEmpty()) return "";
+        try {
+            return new String(Base64.getDecoder().decode(b64), StandardCharsets.UTF_8);
+        } catch (IllegalArgumentException e) {
+            return "";
+        }
     }
 
     /**
@@ -135,7 +230,7 @@ public class WebhookResponseConfig {
 
         // 1. Check for Query Parameter Override (e.g., /?status=302&location=... or /?status=401)
         Map<String, String> queryParams = parseQueryParams(reqPath);
-        if (queryParams.containsKey("status") || queryParams.containsKey("location") || queryParams.containsKey("body")) {
+        if (queryParams.containsKey("status") || queryParams.containsKey("location") || queryParams.containsKey("body") || queryParams.containsKey("type")) {
             return buildDynamicOverrideResponse(queryParams, clientIp, port);
         }
 
@@ -157,11 +252,13 @@ public class WebhookResponseConfig {
                 .replace("{{headers}}", escapeHtml(rawHeaders != null && !rawHeaders.trim().isEmpty() ? rawHeaders.trim() : "No headers captured."));
 
         byte[] bodyBytes = formattedBody.getBytes(StandardCharsets.UTF_8);
+        String safeStatus = validateAndFormatStatus(statusCode, "200 OK");
+        String safeContentType = stripCrlf(contentType != null ? contentType : "text/html; charset=utf-8");
 
         StringBuilder headerBuilder = new StringBuilder();
-        headerBuilder.append("HTTP/1.1 ").append(statusCode).append("\r\n");
+        headerBuilder.append("HTTP/1.1 ").append(safeStatus).append("\r\n");
         headerBuilder.append("Server: ReverseShellReceiver/2.0\r\n");
-        headerBuilder.append("Content-Type: ").append(contentType).append("\r\n");
+        headerBuilder.append("Content-Type: ").append(safeContentType).append("\r\n");
         headerBuilder.append("Content-Length: ").append(bodyBytes.length).append("\r\n");
         headerBuilder.append("Connection: close\r\n");
 
@@ -172,8 +269,8 @@ public class WebhookResponseConfig {
             headerBuilder.append("Access-Control-Expose-Headers: *\r\n");
         }
 
-        if (statusCode.startsWith("301") || statusCode.startsWith("302") || statusCode.startsWith("307") || statusCode.startsWith("308")) {
-            String sanitizedRedirect = redirectLocation != null ? redirectLocation.replaceAll("[\r\n]", "") : "";
+        if (safeStatus.startsWith("301") || safeStatus.startsWith("302") || safeStatus.startsWith("307") || safeStatus.startsWith("308")) {
+            String sanitizedRedirect = stripCrlf(redirectLocation);
             headerBuilder.append("Location: ").append(sanitizedRedirect).append("\r\n");
         }
 
@@ -197,8 +294,8 @@ public class WebhookResponseConfig {
             String[] kv = pair.split("=", 2);
             if (kv.length == 2) {
                 try {
-                    String k = URLDecoder.decode(kv[0], "UTF-8").toLowerCase();
-                    String v = URLDecoder.decode(kv[1], "UTF-8");
+                    String k = stripCrlf(URLDecoder.decode(kv[0], "UTF-8")).toLowerCase();
+                    String v = stripCrlf(URLDecoder.decode(kv[1], "UTF-8"));
                     map.put(k, v);
                 } catch (Exception ignored) {}
             }
@@ -207,16 +304,17 @@ public class WebhookResponseConfig {
     }
 
     private byte[] buildDynamicOverrideResponse(Map<String, String> params, String clientIp, int port) {
-        String dynStatus = params.getOrDefault("status", statusCode);
-        if (dynStatus.matches("^\\d+$")) {
-            dynStatus = dynStatus + " Custom";
+        String rawStatus = params.get("status");
+        String dynStatus = validateAndFormatStatus(rawStatus, validateAndFormatStatus(statusCode, "200 OK"));
+        String dynContentType = stripCrlf(params.getOrDefault("type", contentType)).trim();
+        if (dynContentType.isEmpty()) {
+            dynContentType = stripCrlf(contentType != null ? contentType : "text/html; charset=utf-8");
         }
-        String dynContentType = params.getOrDefault("type", contentType);
         String dynLocation = params.get("location");
         if (dynLocation != null) {
-            dynLocation = dynLocation.replaceAll("[\r\n]", "");
+            dynLocation = stripCrlf(dynLocation);
         }
-        String dynBody = params.getOrDefault("body", "Dynamic response dispatched to client " + clientIp);
+        String dynBody = stripCrlf(params.getOrDefault("body", "Dynamic response dispatched to client " + clientIp));
 
         byte[] bodyBytes = dynBody.getBytes(StandardCharsets.UTF_8);
         StringBuilder headerBuilder = new StringBuilder();
@@ -244,6 +342,62 @@ public class WebhookResponseConfig {
         System.arraycopy(bodyBytes, 0, fullResponse, headerBytes.length, bodyBytes.length);
 
         return fullResponse;
+    }
+
+    private static final Pattern VALID_STATUS_PATTERN = Pattern.compile("^([1-5]\\d{2})(?:\\s+[A-Za-z ]+)?$");
+
+    public static String stripCrlf(String input) {
+        if (input == null) return "";
+        return input.replaceAll("[\r\n]", "");
+    }
+
+    public static String validateAndFormatStatus(String rawStatus, String fallback) {
+        String safeFallback = (fallback != null && VALID_STATUS_PATTERN.matcher(stripCrlf(fallback).trim()).matches())
+                ? formatCanonicalStatus(Integer.parseInt(stripCrlf(fallback).trim().substring(0, 3)))
+                : "200 OK";
+        if (rawStatus == null) {
+            return safeFallback;
+        }
+        // Reject any status string that originally contained CR or LF or invalid characters
+        if (rawStatus.indexOf('\r') >= 0 || rawStatus.indexOf('\n') >= 0) {
+            return safeFallback;
+        }
+        String cleaned = stripCrlf(rawStatus).trim();
+        Matcher matcher = VALID_STATUS_PATTERN.matcher(cleaned);
+        if (!matcher.matches()) {
+            return safeFallback;
+        }
+        int code = Integer.parseInt(matcher.group(1));
+        if (code < 100 || code > 599) {
+            return safeFallback;
+        }
+        return formatCanonicalStatus(code);
+    }
+
+    private static String formatCanonicalStatus(int code) {
+        switch (code) {
+            case 200: return "200 OK";
+            case 201: return "201 Created";
+            case 202: return "202 Accepted";
+            case 204: return "204 No Content";
+            case 301: return "301 Moved Permanently";
+            case 302: return "302 Found";
+            case 303: return "303 See Other";
+            case 304: return "304 Not Modified";
+            case 307: return "307 Temporary Redirect";
+            case 308: return "308 Permanent Redirect";
+            case 400: return "400 Bad Request";
+            case 401: return "401 Unauthorized";
+            case 403: return "403 Forbidden";
+            case 404: return "404 Not Found";
+            case 405: return "405 Method Not Allowed";
+            case 429: return "429 Too Many Requests";
+            case 431: return "431 Request Header Fields Too Large";
+            case 500: return "500 Internal Server Error";
+            case 502: return "502 Bad Gateway";
+            case 503: return "503 Service Unavailable";
+            default:  return code + " Custom";
+        }
     }
 
     public static String escapeHtml(String input) {

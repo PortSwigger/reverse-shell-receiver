@@ -55,10 +55,15 @@ public class ReverseShellReceiverPanel extends JPanel {
     private final ExecutorService ioExecutor = Executors.newCachedThreadPool();
 
     // --- Listener Core State ---
+    public static final int WEBHOOK_SO_TIMEOUT_MS = 5000;
+    public static final int MAX_HEADER_LINE_BYTES = 8 * 1024;
+    public static final int MAX_TOTAL_HEADER_BYTES = 64 * 1024;
+    public static final int MAX_BODY_BYTES = 10 * 1024 * 1024;
+
     private volatile ServerSocket serverSocket;
     private volatile boolean isListening = false;
     private volatile int currentPort = -1;
-    private Thread listenerThread;
+    private volatile Thread listenerThread;
     private final WebhookResponseConfig webhookConfig = new WebhookResponseConfig();
     private final SessionManager sessionManager;
 
@@ -518,6 +523,16 @@ public class ReverseShellReceiverPanel extends JPanel {
         UITheme.styleTextField(portField);
         portField.setPreferredSize(new Dimension(68, 28));
         callbacks.customizeUiComponent(portField);
+        portField.getDocument().addDocumentListener(new DocumentListener() {
+            private void onPortChanged() {
+                if (isInitialized && !isLoadingSettings) {
+                    saveSettings(false);
+                }
+            }
+            @Override public void insertUpdate(DocumentEvent e) { onPortChanged(); }
+            @Override public void removeUpdate(DocumentEvent e) { onPortChanged(); }
+            @Override public void changedUpdate(DocumentEvent e) { onPortChanged(); }
+        });
 
         tlsCheckBox = new JCheckBox("TLS/SSL Socket");
         tlsCheckBox.setFont(UITheme.FONT_SMALL);
@@ -651,6 +666,15 @@ public class ReverseShellReceiverPanel extends JPanel {
                 configureResponseButton.setVisible(true);
                 mockRoutesButton.setVisible(true);
                 clearHistoryButton.setVisible(true);
+            }
+            if (isInitialized) {
+                saveSettings(false);
+            }
+        });
+
+        tlsCheckBox.addActionListener(e -> {
+            if (isInitialized) {
+                saveSettings(false);
             }
         });
 
@@ -1529,6 +1553,7 @@ public class ReverseShellReceiverPanel extends JPanel {
         }
 
         webhookConfig.autoHostPayload(payloadStr, filename);
+        saveSettings(false);
         String activeIp = payloadIpCombo.getSelectedItem() != null ? (String) payloadIpCombo.getSelectedItem() : "127.0.0.1";
         int activePort = currentPort != -1 ? currentPort : 8080;
 
@@ -1584,6 +1609,7 @@ public class ReverseShellReceiverPanel extends JPanel {
                 return;
             }
 
+            saveSettings(false);
             currentPort = port;
             String mode = (String) modeCombo.getSelectedItem();
             boolean useTls = tlsCheckBox.isSelected();
@@ -1603,16 +1629,7 @@ public class ReverseShellReceiverPanel extends JPanel {
                 cl.show(modeCardsPanel, CARD_WEBHOOK);
             }
 
-            listenerThread = new Thread(() -> {
-                List<String> ipAddresses = getAvailableIpAddresses();
-                SwingUtilities.invokeLater(() -> {
-                    statusField.setText("ONLINE");
-                    statusField.setBackground(UITheme.STATUS_SUCCESS);
-                    updateIpDisplay(ipAddresses, port, mode, useTls);
-                    vpnWarningLabel.setText(useTls ? "TLS Active - Click address to copy HTTPS URL." : "Click any address chip to copy.");
-                });
-                runListenerLoop(port, mode, useTls);
-            });
+            listenerThread = new Thread(() -> runListenerLoop(port, mode, useTls), "ReverseShellReceiver-Listener-" + port);
             listenerThread.start();
 
         } catch (NumberFormatException e) {
@@ -1621,113 +1638,218 @@ public class ReverseShellReceiverPanel extends JPanel {
     }
 
     private void runListenerLoop(int port, String mode, boolean useTls) {
+        ServerSocket localServer = null;
         try {
             if (useTls) {
-                serverSocket = TlsSocketHelper.createTlsServerSocket(port, 50, InetAddress.getByName("0.0.0.0"), callbacks);
+                localServer = TlsSocketHelper.createTlsServerSocket(port, 50, InetAddress.getByName("0.0.0.0"), callbacks);
                 callbacks.printOutput("TLS/SSL Listener started on port " + port + " in mode: " + mode);
             } else {
-                serverSocket = new ServerSocket(port, 50, InetAddress.getByName("0.0.0.0"));
+                localServer = new ServerSocket(port, 50, InetAddress.getByName("0.0.0.0"));
                 callbacks.printOutput("Plain TCP Listener started on port " + port + " in mode: " + mode);
             }
+            serverSocket = localServer;
 
-            while (isListening) {
+            List<String> ipAddresses = getAvailableIpAddresses();
+            SwingUtilities.invokeLater(() -> {
+                if (isListening) {
+                    statusField.setText("ONLINE");
+                    statusField.setBackground(UITheme.STATUS_SUCCESS);
+                    updateIpDisplay(ipAddresses, port, mode, useTls);
+                    vpnWarningLabel.setText(useTls ? "TLS Active - Click address to copy HTTPS URL." : "Click any address chip to copy.");
+                }
+            });
+
+            while (isListening && !localServer.isClosed()) {
                 if ("Reverse Shell".equals(mode)) {
                     try {
-                        Socket client = serverSocket.accept();
+                        Socket client = localServer.accept();
                         sessionManager.registerNewSession(client);
                     } catch (IOException e) {
-                        if (isListening) {
-                            callbacks.printError("Reverse shell accept error: " + e.getMessage());
+                        if (!isListening || localServer.isClosed()) {
+                            break;
                         }
+                        callbacks.printError("Reverse shell accept error: " + e.getMessage());
                     }
                 } else {
-                    // HTTP Webhook Mode
-                    try (Socket client = serverSocket.accept()) {
-                        handleWebhookRequest(client, port);
+                    // HTTP Webhook Mode: accept and dispatch to worker pool concurrently
+                    try {
+                        Socket client = localServer.accept();
+                        client.setSoTimeout(WEBHOOK_SO_TIMEOUT_MS);
+                        ioExecutor.submit(() -> {
+                            try (Socket c = client) {
+                                handleWebhookRequest(c, port, useTls);
+                            } catch (SocketTimeoutException ignored) {
+                                // Idle client timed out after WEBHOOK_SO_TIMEOUT_MS
+                            } catch (Throwable t) {
+                                if (isListening) {
+                                    callbacks.printError("Webhook request error: " + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()));
+                                }
+                            }
+                        });
                     } catch (IOException e) {
-                        if (isListening) {
-                            callbacks.printError("Webhook request error: " + e.getMessage());
+                        if (!isListening || localServer.isClosed()) {
+                            break;
                         }
+                        callbacks.printError("Webhook accept error: " + e.getMessage());
                     }
                 }
             }
-        } catch (Exception e) {
+        } catch (Throwable t) {
             if (isListening) {
-                callbacks.printError("Listener socket error: " + e.getMessage());
-                SwingUtilities.invokeLater(() -> {
-                    JOptionPane.showMessageDialog(this, "Failed to bind to port " + port + ": " + e.getMessage(), "Listener Error", JOptionPane.ERROR_MESSAGE);
-                    stopListener();
-                });
+                String errMsg = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
+                callbacks.printError("Listener socket error on port " + port + ": " + errMsg);
+                if (!GraphicsEnvironment.isHeadless()) {
+                    SwingUtilities.invokeLater(() -> JOptionPane.showMessageDialog(
+                            this,
+                            "Listener stopped on port " + port + ": " + errMsg,
+                            "Listener Error",
+                            JOptionPane.ERROR_MESSAGE
+                    ));
+                }
             }
         } finally {
-            if (serverSocket != null && !serverSocket.isClosed()) {
-                try { serverSocket.close(); } catch (IOException ignored) {}
+            if (localServer != null && !localServer.isClosed()) {
+                try { localServer.close(); } catch (IOException ignored) {}
+            }
+            if (serverSocket == localServer || isListening) {
+                stopListener();
             }
         }
     }
 
-    private void handleWebhookRequest(Socket client, int port) throws IOException {
-        BufferedReader reader = new BufferedReader(new InputStreamReader(client.getInputStream()));
+    void handleWebhookRequest(Socket client, int port) throws IOException {
+        handleWebhookRequest(client, port, client instanceof javax.net.ssl.SSLSocket);
+    }
+
+    void handleWebhookRequest(Socket client, int port, boolean useTls) throws IOException {
+        client.setSoTimeout(WEBHOOK_SO_TIMEOUT_MS);
+        InputStream rawIn = new BufferedInputStream(client.getInputStream());
         StringBuilder reqBuilder = new StringBuilder();
-        String line;
         String method = "GET";
         String path = "/";
-        String hostHeader = "localhost";
         int contentLength = 0;
+        int totalHeaderBytes = 0;
+        boolean firstLine = true;
+        boolean sawAnyByte = false;
 
-        while ((line = reader.readLine()) != null && !line.isEmpty()) {
-            reqBuilder.append(line).append("\n");
-            if (line.contains(" HTTP/")) {
+        ByteArrayOutputStream lineBuf = new ByteArrayOutputStream(256);
+        while (true) {
+            lineBuf.reset();
+            boolean eofOnLine = false;
+            while (true) {
+                int b = rawIn.read();
+                if (b == -1) {
+                    eofOnLine = true;
+                    break;
+                }
+                sawAnyByte = true;
+                totalHeaderBytes++;
+                if (totalHeaderBytes > MAX_TOTAL_HEADER_BYTES) {
+                    sendHttpErrorResponse(client, "431 Request Header Fields Too Large", "431 Request Header Fields Too Large\n");
+                    return;
+                }
+                if (b == '\n') {
+                    break;
+                }
+                if (b != '\r') {
+                    lineBuf.write(b);
+                    if (lineBuf.size() > MAX_HEADER_LINE_BYTES) {
+                        sendHttpErrorResponse(client, "431 Request Header Fields Too Large", "431 Request Header Fields Too Large\n");
+                        return;
+                    }
+                }
+            }
+
+            if (eofOnLine && lineBuf.size() == 0) {
+                break;
+            }
+
+            String line = new String(lineBuf.toByteArray(), StandardCharsets.UTF_8);
+            if (line.isEmpty()) {
+                break;
+            }
+
+            reqBuilder.append(line).append("\r\n");
+            if (firstLine) {
+                firstLine = false;
                 String[] parts = line.split(" ");
                 if (parts.length >= 2) {
                     method = parts[0];
                     path = parts[1];
                 }
+            } else {
+                String lower = line.toLowerCase();
+                if (lower.startsWith("content-length:")) {
+                    try {
+                        contentLength = Integer.parseInt(line.substring(line.indexOf(":") + 1).trim());
+                        if (contentLength < 0) contentLength = 0;
+                        if (contentLength > MAX_BODY_BYTES) contentLength = MAX_BODY_BYTES;
+                    } catch (NumberFormatException ignored) {}
+                }
             }
-            if (line.toLowerCase().startsWith("content-length:")) {
-                try {
-                    contentLength = Integer.parseInt(line.substring(line.indexOf(":") + 1).trim());
-                    if (contentLength > 10 * 1024 * 1024) contentLength = 10 * 1024 * 1024;
-                } catch (NumberFormatException ignored) {}
-            }
-            if (line.toLowerCase().startsWith("host:")) {
-                hostHeader = line.substring(5).trim();
+
+            if (eofOnLine) {
+                break;
             }
         }
+
+        if (!sawAnyByte) {
+            return;
+        }
+
+        String rawHeaders = reqBuilder.toString();
+        reqBuilder.append("\r\n");
 
         if (contentLength > 0) {
-            char[] body = new char[contentLength];
-            int read = 0;
-            while (read < contentLength) {
-                int r = reader.read(body, read, contentLength - read);
+            ByteArrayOutputStream bodyBuf = new ByteArrayOutputStream(Math.min(contentLength, 4096));
+            byte[] chunk = new byte[4096];
+            int remaining = contentLength;
+            while (remaining > 0) {
+                int r = rawIn.read(chunk, 0, Math.min(chunk.length, remaining));
                 if (r == -1) break;
-                read += r;
+                bodyBuf.write(chunk, 0, r);
+                remaining -= r;
             }
-            reqBuilder.append(body, 0, read);
+            reqBuilder.append(new String(bodyBuf.toByteArray(), StandardCharsets.UTF_8));
         }
 
-        String clientIp = client.getInetAddress().getHostAddress();
+        String clientIp = client.getInetAddress() != null ? client.getInetAddress().getHostAddress() : "127.0.0.1";
 
         // Build and write custom response with rich telemetry and routing
-        byte[] responseBytes = webhookConfig.buildResponseBytes(clientIp, method, path, port, reqBuilder.toString(), contentLength);
-        client.getOutputStream().write(responseBytes);
-        client.getOutputStream().flush();
+        byte[] responseBytes = webhookConfig.buildResponseBytes(clientIp, method, path, port, rawHeaders, contentLength);
+        OutputStream out = client.getOutputStream();
+        out.write(responseBytes);
+        out.flush();
 
         if (!path.equals("/favicon.ico")) {
             byte[] reqBytes = reqBuilder.toString().getBytes(StandardCharsets.UTF_8);
 
-            String host = "localhost";
-            int reqPort = port;
-            if (hostHeader.contains(":")) {
-                String[] hp = hostHeader.split(":");
-                host = hp[0];
-                try { reqPort = Integer.parseInt(hp[1]); } catch (NumberFormatException ignored) {}
-            } else if (!hostHeader.isEmpty()) {
-                host = hostHeader;
+            String targetHost = "127.0.0.1";
+            InetAddress localAddr = client.getLocalAddress();
+            if (localAddr != null && !localAddr.isAnyLocalAddress()) {
+                targetHost = localAddr.isLoopbackAddress() ? "127.0.0.1" : localAddr.getHostAddress();
             }
+            int targetPort = client.getLocalPort() > 0 ? client.getLocalPort() : port;
+            String protocol = (useTls || client instanceof javax.net.ssl.SSLSocket) ? "https" : "http";
 
-            IHttpService service = new HttpServiceImpl(host, reqPort, "http");
+            IHttpService service = new HttpServiceImpl(targetHost, targetPort, protocol);
             addWebhookEntry(method, path, clientIp, reqBytes.length, reqBytes, responseBytes, service);
+        }
+    }
+
+    private void sendHttpErrorResponse(Socket client, String status, String bodyText) {
+        try {
+            byte[] bodyBytes = bodyText.getBytes(StandardCharsets.UTF_8);
+            String headers = "HTTP/1.1 " + status + "\r\n" +
+                    "Server: ReverseShellReceiver/2.0\r\n" +
+                    "Content-Type: text/plain; charset=utf-8\r\n" +
+                    "Content-Length: " + bodyBytes.length + "\r\n" +
+                    "Connection: close\r\n\r\n";
+            OutputStream out = client.getOutputStream();
+            out.write(headers.getBytes(StandardCharsets.UTF_8));
+            out.write(bodyBytes);
+            out.flush();
+        } catch (IOException ignored) {
         }
     }
 
@@ -1784,6 +1906,20 @@ public class ReverseShellReceiverPanel extends JPanel {
     // =========================================================================
     // POPUP DIALOGS: MOCK ROUTES, RESPONSE CONFIG & KILL PORTS
     // =========================================================================
+    void reloadMockRoutesTableModel(DefaultTableModel model) {
+        model.setRowCount(0);
+        for (MockRoute r : webhookConfig.getMockRoutes()) {
+            model.addRow(new Object[] {
+                    r.isEnabled(),
+                    r.getPath(),
+                    r.getMatchType().getDisplayName(),
+                    r.getStatusCode(),
+                    r.getContentType(),
+                    r.getDescription()
+            });
+        }
+    }
+
     private void showMockRoutesDialog() {
         JDialog dialog = new JDialog(SwingUtilities.getWindowAncestor(this), "Mock Endpoint Routes & SSRF Redirector", Dialog.ModalityType.APPLICATION_MODAL);
         dialog.setLayout(new BorderLayout(10, 10));
@@ -1796,10 +1932,16 @@ public class ReverseShellReceiverPanel extends JPanel {
             @Override public boolean isCellEditable(int row, int col) { return col == 0; }
         };
 
-        List<MockRoute> routes = webhookConfig.getMockRoutes();
-        for (MockRoute r : routes) {
-            model.addRow(new Object[] { r.isEnabled(), r.getPath(), r.getMatchType().getDisplayName(), r.getStatusCode(), r.getContentType(), r.getDescription() });
-        }
+        final boolean[] isReloading = { false };
+        Runnable syncTable = () -> {
+            isReloading[0] = true;
+            try {
+                reloadMockRoutesTableModel(model);
+            } finally {
+                isReloading[0] = false;
+            }
+        };
+        syncTable.run();
 
         JTable table = new JTable(model);
         UITheme.styleTable(table);
@@ -1808,10 +1950,18 @@ public class ReverseShellReceiverPanel extends JPanel {
         callbacks.customizeUiComponent(table.getTableHeader());
 
         model.addTableModelListener(e -> {
+            if (isReloading[0]) return;
             int row = e.getFirstRow();
-            if (row >= 0 && row < routes.size()) {
-                boolean enabled = (Boolean) model.getValueAt(row, 0);
-                routes.get(row).setEnabled(enabled);
+            if (row >= 0 && row < model.getRowCount()) {
+                Boolean enabledObj = (Boolean) model.getValueAt(row, 0);
+                boolean enabled = enabledObj != null && enabledObj;
+                String path = String.valueOf(model.getValueAt(row, 1));
+                MockRoute route = webhookConfig.findRouteByPath(path);
+                if (route != null) {
+                    route.setEnabled(enabled);
+                }
+                syncTable.run();
+                saveSettings(false);
             }
         });
 
@@ -1823,17 +1973,32 @@ public class ReverseShellReceiverPanel extends JPanel {
         addBtn.addActionListener(e -> {
             String path = JOptionPane.showInputDialog(dialog, "Enter Route Path (e.g. /my-redirect or /api/data):", "/custom-endpoint");
             if (path != null && !path.trim().isEmpty()) {
-                MockRoute newRoute = new MockRoute(path.trim(), MockRoute.MatchType.EXACT, "200 OK", "application/json", "{\"status\":\"ok\"}", "", "Custom Mock Endpoint");
+                String normalizedPath = path.trim();
+                if (!normalizedPath.startsWith("/")) {
+                    normalizedPath = "/" + normalizedPath;
+                }
+                webhookConfig.removeMockRouteByPath(normalizedPath);
+                MockRoute newRoute = new MockRoute(normalizedPath, MockRoute.MatchType.EXACT, "200 OK", "application/json", "{\"status\":\"ok\"}", "", "Custom Mock Endpoint");
                 webhookConfig.addMockRoute(newRoute);
-                model.addRow(new Object[] { newRoute.isEnabled(), newRoute.getPath(), newRoute.getMatchType().getDisplayName(), newRoute.getStatusCode(), newRoute.getContentType(), newRoute.getDescription() });
+                syncTable.run();
+                saveSettings(false);
             }
         });
 
         removeBtn.addActionListener(e -> {
-            int row = table.getSelectedRow();
-            if (row >= 0 && row < routes.size()) {
-                webhookConfig.removeMockRoute(routes.get(row));
-                model.removeRow(row);
+            int viewRow = table.getSelectedRow();
+            if (viewRow >= 0) {
+                int modelRow = table.convertRowIndexToModel(viewRow);
+                if (modelRow >= 0 && modelRow < model.getRowCount()) {
+                    String path = String.valueOf(model.getValueAt(modelRow, 1));
+                    webhookConfig.removeMockRouteByPath(path);
+                    syncTable.run();
+                    if (table.getRowCount() > 0) {
+                        int nextRow = Math.min(viewRow, table.getRowCount() - 1);
+                        table.setRowSelectionInterval(nextRow, nextRow);
+                    }
+                    saveSettings(false);
+                }
             }
         });
 
@@ -1918,6 +2083,7 @@ public class ReverseShellReceiverPanel extends JPanel {
             webhookConfig.setContentType((String) ctCombo.getSelectedItem());
             webhookConfig.setEnableCors(corsBox.isSelected());
             webhookConfig.setResponseBody(bodyArea.getText());
+            saveSettings(false);
             dialog.dispose();
             JOptionPane.showMessageDialog(this, "Webhook response configuration updated.", "Saved", JOptionPane.INFORMATION_MESSAGE);
         });
@@ -1958,9 +2124,9 @@ public class ReverseShellReceiverPanel extends JPanel {
             @Override public boolean isCellEditable(int row, int col) { return col == 0; }
         };
 
-        for (PortInfo p : usedPorts) {
-            boolean isCurrent = (p.getPort() == currentPort);
-            model.addRow(new Object[] { isCurrent, p.getPort(), p.getProtocol(), p.getLocalAddress(), p.getPid() != -1 ? p.getPid() : "N/A", p.getProcessName() });
+        int burpPid = PortScanner.getCurrentPid();
+        for (PortInfo p : PortScanner.excludePid(usedPorts, burpPid)) {
+            model.addRow(new Object[] { false, p.getPort(), p.getProtocol(), p.getLocalAddress(), p.getPid() != -1 ? p.getPid() : "N/A", p.getProcessName() });
         }
 
         JTable table = new JTable(model);
@@ -2119,19 +2285,66 @@ public class ReverseShellReceiverPanel extends JPanel {
         sessionManager.closeAll();
     }
 
+    public WebhookResponseConfig getWebhookConfig() {
+        return webhookConfig;
+    }
+
+    String getStatusText() {
+        return statusField.getText();
+    }
+
+    boolean isStartButtonEnabled() {
+        return startButton.isEnabled();
+    }
+
+    IHttpService getLatestWebhookHttpService() {
+        if (requestHistory.isEmpty()) return null;
+        return requestHistory.get(requestHistory.size() - 1).httpService;
+    }
+
+    private volatile boolean isLoadingSettings = false;
+
     public void saveSettings(boolean showMessage) {
+        if (isLoadingSettings) return;
         callbacks.saveExtensionSetting("port", portField.getText());
         callbacks.saveExtensionSetting("mode", (String) modeCombo.getSelectedItem());
+        callbacks.saveExtensionSetting("tls", Boolean.toString(tlsCheckBox.isSelected()));
+        callbacks.saveExtensionSetting("webhook_status_code", webhookConfig.getStatusCode());
+        callbacks.saveExtensionSetting("webhook_content_type", webhookConfig.getContentType());
+        callbacks.saveExtensionSetting("webhook_enable_cors", Boolean.toString(webhookConfig.isEnableCors()));
+        callbacks.saveExtensionSetting("webhook_redirect_location", webhookConfig.getRedirectLocation());
+        callbacks.saveExtensionSetting("webhook_response_body", webhookConfig.getResponseBody());
+        callbacks.saveExtensionSetting("webhook_mock_routes", webhookConfig.serializeMockRoutes());
         if (showMessage) {
             callbacks.printOutput("Settings saved.");
         }
     }
 
     public void loadSettings() {
-        String port = callbacks.loadExtensionSetting("port");
-        String mode = callbacks.loadExtensionSetting("mode");
-        if (port != null) portField.setText(port);
-        if (mode != null) modeCombo.setSelectedItem(mode);
+        isLoadingSettings = true;
+        try {
+            String port = callbacks.loadExtensionSetting("port");
+            String mode = callbacks.loadExtensionSetting("mode");
+            String tls = callbacks.loadExtensionSetting("tls");
+            String statusCode = callbacks.loadExtensionSetting("webhook_status_code");
+            String contentType = callbacks.loadExtensionSetting("webhook_content_type");
+            String enableCors = callbacks.loadExtensionSetting("webhook_enable_cors");
+            String redirectLocation = callbacks.loadExtensionSetting("webhook_redirect_location");
+            String responseBody = callbacks.loadExtensionSetting("webhook_response_body");
+            String mockRoutes = callbacks.loadExtensionSetting("webhook_mock_routes");
+
+            if (statusCode != null) webhookConfig.setStatusCode(statusCode);
+            if (contentType != null) webhookConfig.setContentType(contentType);
+            if (enableCors != null) webhookConfig.setEnableCors(Boolean.parseBoolean(enableCors));
+            if (redirectLocation != null) webhookConfig.setRedirectLocation(redirectLocation);
+            if (responseBody != null) webhookConfig.setResponseBody(responseBody);
+            if (mockRoutes != null) webhookConfig.deserializeMockRoutes(mockRoutes);
+            if (port != null) portField.setText(port);
+            if (tls != null) tlsCheckBox.setSelected(Boolean.parseBoolean(tls));
+            if (mode != null) modeCombo.setSelectedItem(mode);
+        } finally {
+            isLoadingSettings = false;
+        }
     }
 
     public void addEntry(IHttpRequestResponse requestResponse, int toolFlag) {

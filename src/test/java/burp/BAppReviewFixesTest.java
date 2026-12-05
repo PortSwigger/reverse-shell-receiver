@@ -377,6 +377,297 @@ public class BAppReviewFixesTest {
     }
 
     // =========================================================================
+    // NEW BAPP REVIEW FIXES (7 ITEMS)
+    // =========================================================================
+
+    @Test
+    public void testKillPortsExcludesBurpOwnPid() {
+        int currentPid = burp.listener.PortScanner.getCurrentPid();
+        assertTrue("Current JVM PID must be resolved (> 0)", currentPid > 0);
+
+        java.util.List<burp.listener.PortScanner.PortInfo> rawList = new java.util.ArrayList<>();
+        rawList.add(new burp.listener.PortScanner.PortInfo(8080, "TCP", "127.0.0.1", currentPid, "java"));
+        rawList.add(new burp.listener.PortScanner.PortInfo(18080, "TCP", "0.0.0.0", currentPid, "java"));
+        rawList.add(new burp.listener.PortScanner.PortInfo(9090, "TCP", "0.0.0.0", currentPid + 99999, "nc"));
+
+        java.util.List<burp.listener.PortScanner.PortInfo> filtered = burp.listener.PortScanner.excludePid(rawList, currentPid);
+        assertEquals("Both Burp ports must be excluded", 1, filtered.size());
+        assertEquals(9090, filtered.get(0).getPort());
+
+        assertFalse("killProcess must refuse to kill Burp's own PID", burp.listener.PortScanner.killProcess(currentPid));
+    }
+
+    @Test
+    public void testOversizedRequestLineAndHeadersReturn431WithoutOom() throws Exception {
+        ReverseShellReceiverPanel panel = new ReverseShellReceiverPanel(createFullMockCallbacks(new HashMap<>()));
+
+        // 1. Send > 8 KB single line with no newline
+        byte[] oversizedLine = new byte[ReverseShellReceiverPanel.MAX_HEADER_LINE_BYTES + 512];
+        java.util.Arrays.fill(oversizedLine, (byte) 'A');
+
+        BoundedTestSocket sock1 = new BoundedTestSocket(oversizedLine, 18080);
+        panel.handleWebhookRequest(sock1, 18080, false);
+
+        String resp1 = new String(sock1.getWrittenBytes(), java.nio.charset.StandardCharsets.UTF_8);
+        assertTrue("Oversized request line must return 431", resp1.startsWith("HTTP/1.1 431"));
+
+        // 2. Send > 64 KB total headers across multiple valid-length lines
+        StringBuilder manyHeaders = new StringBuilder("GET /test HTTP/1.1\r\n");
+        String singleHeader = "X-Pad-Header: " + new String(new char[1000]).replace('\0', 'B') + "\r\n";
+        for (int i = 0; i < 70; i++) {
+            manyHeaders.append(singleHeader);
+        }
+        manyHeaders.append("\r\n");
+
+        BoundedTestSocket sock2 = new BoundedTestSocket(manyHeaders.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8), 18080);
+        panel.handleWebhookRequest(sock2, 18080, false);
+
+        String resp2 = new String(sock2.getWrittenBytes(), java.nio.charset.StandardCharsets.UTF_8);
+        assertTrue("Oversized total headers must return 431", resp2.startsWith("HTTP/1.1 431"));
+        panel.cleanup();
+    }
+
+    @Test
+    public void testIdleConnectionDoesNotBlockConcurrentWebhookRequests() throws Exception {
+        ReverseShellReceiverPanel panel = new ReverseShellReceiverPanel(createFullMockCallbacks(new HashMap<>()));
+
+        try (java.net.ServerSocket server = new java.net.ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))) {
+            int port = server.getLocalPort();
+            java.util.concurrent.ExecutorService pool = Executors.newCachedThreadPool();
+            AtomicBoolean running = new AtomicBoolean(true);
+
+            Thread acceptThread = new Thread(() -> {
+                while (running.get()) {
+                    try {
+                        Socket client = server.accept();
+                        client.setSoTimeout(ReverseShellReceiverPanel.WEBHOOK_SO_TIMEOUT_MS);
+                        pool.submit(() -> {
+                            try (Socket c = client) {
+                                panel.handleWebhookRequest(c, port, false);
+                            } catch (Throwable ignored) {}
+                        });
+                    } catch (Exception e) {
+                        break;
+                    }
+                }
+            });
+            acceptThread.start();
+
+            // Client 1 connects and sends nothing (idle)
+            try (Socket idleClient = new Socket("127.0.0.1", port);
+                 Socket activeClient = new Socket("127.0.0.1", port)) {
+                activeClient.setSoTimeout(2000);
+                long start = System.currentTimeMillis();
+                activeClient.getOutputStream().write("GET /c HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                activeClient.getOutputStream().flush();
+
+                java.io.BufferedReader reader = new java.io.BufferedReader(new java.io.InputStreamReader(activeClient.getInputStream()));
+                String statusLine = reader.readLine();
+                long elapsed = System.currentTimeMillis() - start;
+
+                assertNotNull("Active client must receive a response while idle client is connected", statusLine);
+                assertTrue("Response must be 200 OK", statusLine.contains("200 OK"));
+                assertTrue("Response must arrive quickly (< 1500ms) despite idle client", elapsed < 1500);
+            } finally {
+                running.set(false);
+                pool.shutdownNow();
+            }
+        } finally {
+            panel.cleanup();
+        }
+    }
+
+    @Test
+    public void testMockRoutesSyncOnAddDeleteAndToggle() {
+        ReverseShellReceiverPanel panel = new ReverseShellReceiverPanel(createFullMockCallbacks(new HashMap<>()));
+        burp.listener.WebhookResponseConfig config = panel.getWebhookConfig();
+        DefaultTableModel model = new DefaultTableModel(new String[] { "Enabled", "Path", "Match Type", "Status", "Content-Type", "Description" }, 0);
+
+        panel.reloadMockRoutesTableModel(model);
+        assertEquals(4, model.getRowCount());
+
+        // 1. Add /test-new and verify it is served, then delete it and verify it is no longer served
+        config.removeMockRouteByPath("/test-new");
+        config.addMockRoute(new burp.listener.MockRoute("/test-new", burp.listener.MockRoute.MatchType.EXACT, "200 OK", "application/json", "{\"status\":\"ok\"}", "", "Custom"));
+        panel.reloadMockRoutesTableModel(model);
+        assertEquals(5, model.getRowCount());
+        assertNotNull(config.findMatchingRoute("/test-new"));
+
+        // Delete selected row for /test-new (row 4)
+        String pathToRemove = String.valueOf(model.getValueAt(4, 1));
+        assertEquals("/test-new", pathToRemove);
+        config.removeMockRouteByPath(pathToRemove);
+        panel.reloadMockRoutesTableModel(model);
+        assertEquals(4, model.getRowCount());
+        assertNull("Deleted route /test-new must no longer be served", config.findMatchingRoute("/test-new"));
+
+        // 2. Delete row 0 twice (/redirect, then /aws-meta)
+        String firstRowPath1 = String.valueOf(model.getValueAt(0, 1));
+        assertEquals("/redirect", firstRowPath1);
+        config.removeMockRouteByPath(firstRowPath1);
+        panel.reloadMockRoutesTableModel(model);
+
+        String firstRowPath2 = String.valueOf(model.getValueAt(0, 1));
+        assertEquals("/aws-meta", firstRowPath2);
+        config.removeMockRouteByPath(firstRowPath2);
+        panel.reloadMockRoutesTableModel(model);
+
+        assertEquals(2, model.getRowCount());
+        assertNull("/redirect must be gone", config.findMatchingRoute("/redirect"));
+        assertNull("/aws-meta must be gone", config.findMatchingRoute("/aws-meta"));
+
+        // 3. Toggle Enabled on the new row 0 (/payload)
+        String currentRow0Path = String.valueOf(model.getValueAt(0, 1));
+        assertEquals("/payload", currentRow0Path);
+        burp.listener.MockRoute payloadRoute = config.findRouteByPath(currentRow0Path);
+        assertNotNull(payloadRoute);
+        payloadRoute.setEnabled(false);
+        panel.reloadMockRoutesTableModel(model);
+        assertNull("Disabled route /payload must not match requests", config.findMatchingRoute("/payload"));
+        panel.cleanup();
+    }
+
+    @Test
+    public void testHeaderInjectionStrippedAndStatusCodeValidated() {
+        burp.listener.WebhookResponseConfig config = new burp.listener.WebhookResponseConfig();
+
+        // 1. Header injection via ?status=
+        byte[] resp1 = config.buildResponseBytes("127.0.0.1", "GET", "/?status=200%0d%0aX-Injected:%20pwned", 8080, "Host: localhost", 0);
+        String str1 = new String(resp1, java.nio.charset.StandardCharsets.UTF_8);
+        assertFalse("Must not allow header injection via status parameter", str1.contains("\r\nX-Injected:"));
+        assertTrue("Invalid status with CRLF must fall back to 200 OK", str1.startsWith("HTTP/1.1 200 OK\r\n"));
+
+        // 2. Out-of-range or non-numeric ?status=
+        byte[] resp2 = config.buildResponseBytes("127.0.0.1", "GET", "/?status=999", 8080, "Host: localhost", 0);
+        String str2 = new String(resp2, java.nio.charset.StandardCharsets.UTF_8);
+        assertTrue("Out-of-range status 999 must fall back to 200 OK", str2.startsWith("HTTP/1.1 200 OK\r\n"));
+
+        byte[] resp3 = config.buildResponseBytes("127.0.0.1", "GET", "/?status=invalid", 8080, "Host: localhost", 0);
+        String str3 = new String(resp3, java.nio.charset.StandardCharsets.UTF_8);
+        assertTrue("Non-numeric status must fall back to 200 OK", str3.startsWith("HTTP/1.1 200 OK\r\n"));
+
+        // 3. Header injection via ?type=
+        byte[] resp4 = config.buildResponseBytes("127.0.0.1", "GET", "/?status=200&type=text/plain%0d%0aX-Injected:%20pwned", 8080, "Host: localhost", 0);
+        String str4 = new String(resp4, java.nio.charset.StandardCharsets.UTF_8);
+        assertFalse("Must not allow header injection via type parameter", str4.contains("\r\nX-Injected:"));
+        assertTrue("CRLF must be stripped from Content-Type header", str4.contains("Content-Type: text/plainX-Injected: pwned\r\n"));
+    }
+
+    @Test
+    public void testSendToRepeaterUsesActualConnectionTargetNotHostHeader() throws Exception {
+        ReverseShellReceiverPanel panel = new ReverseShellReceiverPanel(createFullMockCallbacks(new HashMap<>()));
+
+        String rawReq = "GET /callback HTTP/1.1\r\nHost: spoofed-attacker.example.com:9999\r\nUser-Agent: test\r\n\r\n";
+        BoundedTestSocket sock = new BoundedTestSocket(rawReq.getBytes(java.nio.charset.StandardCharsets.UTF_8), 18080);
+        panel.handleWebhookRequest(sock, 18080, false);
+
+        // Flush SwingUtilities.invokeLater queue
+        SwingUtilities.invokeAndWait(() -> {});
+
+        IHttpService service = panel.getLatestWebhookHttpService();
+        assertNotNull("Webhook entry must record IHttpService", service);
+        assertEquals("Target host must be the actual connection address, not the Host header", "127.0.0.1", service.getHost());
+        assertEquals("Target port must be the actual connection port, not the Host header port", 18080, service.getPort());
+        assertEquals("http", service.getProtocol());
+        panel.cleanup();
+    }
+
+    @Test
+    public void testAllListenerSettingsPersistedAndLoaded() {
+        java.util.Map<String, String> store = new HashMap<>();
+        ReverseShellReceiverPanel panel1 = new ReverseShellReceiverPanel(createFullMockCallbacks(store));
+
+        burp.listener.WebhookResponseConfig cfg1 = panel1.getWebhookConfig();
+        cfg1.setStatusCode("201 Created");
+        cfg1.setContentType("application/json; charset=utf-8");
+        cfg1.setEnableCors(false);
+        cfg1.setRedirectLocation("https://internal.corp/login");
+        cfg1.setResponseBody("{\"custom\":true}");
+        cfg1.removeMockRouteByPath("/aws-meta");
+        cfg1.addMockRoute(new burp.listener.MockRoute("/persisted-route", burp.listener.MockRoute.MatchType.PREFIX, "200 OK", "text/plain", "hello", "", "Persisted"));
+        cfg1.findRouteByPath("/redirect").setEnabled(false);
+
+        panel1.saveSettings(false);
+
+        ReverseShellReceiverPanel panel2 = new ReverseShellReceiverPanel(createFullMockCallbacks(store));
+        panel2.loadSettings();
+
+        burp.listener.WebhookResponseConfig cfg2 = panel2.getWebhookConfig();
+        assertEquals("201 Created", cfg2.getStatusCode());
+        assertEquals("application/json; charset=utf-8", cfg2.getContentType());
+        assertFalse(cfg2.isEnableCors());
+        assertEquals("https://internal.corp/login", cfg2.getRedirectLocation());
+        assertEquals("{\"custom\":true}", cfg2.getResponseBody());
+        assertNull("Deleted route /aws-meta must stay deleted after reload", cfg2.findRouteByPath("/aws-meta"));
+        assertNotNull("Added route /persisted-route must be restored after reload", cfg2.findRouteByPath("/persisted-route"));
+        assertFalse("Disabled state on /redirect must be preserved after reload", cfg2.findRouteByPath("/redirect").isEnabled());
+
+        panel1.cleanup();
+        panel2.cleanup();
+    }
+
+    private static IBurpExtenderCallbacks createFullMockCallbacks(java.util.Map<String, String> settings) {
+        IExtensionHelpers helpers = (IExtensionHelpers) Proxy.newProxyInstance(
+                IExtensionHelpers.class.getClassLoader(),
+                new Class<?>[] { IExtensionHelpers.class },
+                (p, m, a) -> null
+        );
+        IMessageEditor msgEditor = (IMessageEditor) Proxy.newProxyInstance(
+                IMessageEditor.class.getClassLoader(),
+                new Class<?>[] { IMessageEditor.class },
+                (p, m, a) -> "getComponent".equals(m.getName()) ? new JPanel() : null
+        );
+        ITextEditor txtEditor = (ITextEditor) Proxy.newProxyInstance(
+                ITextEditor.class.getClassLoader(),
+                new Class<?>[] { ITextEditor.class },
+                (p, m, a) -> {
+                    if ("getComponent".equals(m.getName())) return new JPanel();
+                    if ("getText".equals(m.getName())) return new byte[0];
+                    return null;
+                }
+        );
+        return (IBurpExtenderCallbacks) Proxy.newProxyInstance(
+                IBurpExtenderCallbacks.class.getClassLoader(),
+                new Class<?>[] { IBurpExtenderCallbacks.class },
+                (proxy, method, args) -> {
+                    String name = method.getName();
+                    if ("getHelpers".equals(name)) return helpers;
+                    if ("createMessageEditor".equals(name)) return msgEditor;
+                    if ("createTextEditor".equals(name)) return txtEditor;
+                    if ("loadExtensionSetting".equals(name)) return settings.get((String) args[0]);
+                    if ("saveExtensionSetting".equals(name)) {
+                        settings.put((String) args[0], (String) args[1]);
+                        return null;
+                    }
+                    if ("getStderr".equals(name) || "getStdout".equals(name)) return new ByteArrayOutputStream();
+                    return null;
+                }
+        );
+    }
+
+    private static class BoundedTestSocket extends Socket {
+        private final ByteArrayInputStream in;
+        private final ByteArrayOutputStream out = new ByteArrayOutputStream();
+        private final int localPort;
+
+        BoundedTestSocket(byte[] requestBytes, int localPort) {
+            this.in = new ByteArrayInputStream(requestBytes);
+            this.localPort = localPort;
+        }
+
+        @Override public InputStream getInputStream() { return in; }
+        @Override public OutputStream getOutputStream() { return out; }
+        @Override public InetAddress getInetAddress() {
+            try { return InetAddress.getByName("127.0.0.1"); } catch (Exception e) { return null; }
+        }
+        @Override public InetAddress getLocalAddress() {
+            try { return InetAddress.getByName("127.0.0.1"); } catch (Exception e) { return null; }
+        }
+        @Override public int getLocalPort() { return localPort; }
+        byte[] getWrittenBytes() { return out.toByteArray(); }
+    }
+
+    // =========================================================================
     // MOCK HELPERS
     // =========================================================================
 

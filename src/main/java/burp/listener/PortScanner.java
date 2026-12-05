@@ -39,9 +39,32 @@ public final class PortScanner {
 
     private PortScanner() {}
 
+    /**
+     * Resolves the PID of the current JVM process (Burp Suite) so it is never listed or killed.
+     */
+    public static int getCurrentPid() {
+        try {
+            Class<?> phClass = Class.forName("java.lang.ProcessHandle");
+            Object current = phClass.getMethod("current").invoke(null);
+            Long pid = (Long) phClass.getMethod("pid").invoke(current);
+            if (pid != null && pid > 0) {
+                return pid.intValue();
+            }
+        } catch (Throwable ignored) {}
+        try {
+            String jvmName = java.lang.management.ManagementFactory.getRuntimeMXBean().getName();
+            int atIdx = jvmName.indexOf('@');
+            if (atIdx > 0) {
+                return Integer.parseInt(jvmName.substring(0, atIdx));
+            }
+        } catch (Throwable ignored) {}
+        return -1;
+    }
+
     public static List<PortInfo> getUsedPorts() {
         List<PortInfo> usedPorts = new ArrayList<>();
         String os = System.getProperty("os.name").toLowerCase();
+        int currentPid = getCurrentPid();
 
         try {
             Map<Integer, String> processMap = os.contains("win") ? getWindowsProcessMap() : new HashMap<>();
@@ -63,6 +86,11 @@ public final class PortScanner {
                         int port = Integer.parseInt(matcher.group(2));
                         int pid = matcher.group(3) != null ? Integer.parseInt(matcher.group(3)) : -1;
 
+                        // Never include Burp's own process
+                        if (currentPid > 0 && pid == currentPid) {
+                            continue;
+                        }
+
                         String processName = "Unknown";
                         if (os.contains("win")) {
                             processName = processMap.getOrDefault(pid, "Unknown");
@@ -78,7 +106,20 @@ public final class PortScanner {
         } catch (IOException | InterruptedException e) {
             // Return whatever was collected
         }
-        return usedPorts;
+        return excludePid(usedPorts, currentPid);
+    }
+
+    public static List<PortInfo> excludePid(List<PortInfo> ports, int excludedPid) {
+        List<PortInfo> filtered = new ArrayList<>();
+        if (ports == null) return filtered;
+        for (PortInfo info : ports) {
+            if (info == null) continue;
+            if (excludedPid > 0 && info.getPid() == excludedPid) {
+                continue;
+            }
+            filtered.add(info);
+        }
+        return filtered;
     }
 
     private static Map<Integer, String> getWindowsProcessMap() {
@@ -103,7 +144,8 @@ public final class PortScanner {
     }
 
     public static boolean killProcess(int pid) {
-        if (pid <= 0) return false;
+        int currentPid = getCurrentPid();
+        if (pid <= 0 || (currentPid > 0 && pid == currentPid)) return false;
         String os = System.getProperty("os.name").toLowerCase();
         try {
             ProcessBuilder pb = os.contains("win")
