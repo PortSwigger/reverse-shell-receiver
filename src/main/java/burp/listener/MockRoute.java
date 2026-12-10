@@ -58,11 +58,13 @@ public class MockRoute {
 
     public byte[] buildResponseBytes(boolean enableCors) {
         byte[] bodyBytes = responseBody != null ? responseBody.getBytes(StandardCharsets.UTF_8) : new byte[0];
+        String safeStatus = WebhookResponseConfig.validateAndFormatStatus(statusCode, "200 OK");
+        String safeContentType = WebhookResponseConfig.stripCrlf(contentType != null ? contentType : "text/plain; charset=utf-8");
 
         StringBuilder headerBuilder = new StringBuilder();
-        headerBuilder.append("HTTP/1.1 ").append(statusCode).append("\r\n");
+        headerBuilder.append("HTTP/1.1 ").append(safeStatus).append("\r\n");
         headerBuilder.append("Server: ReverseShellReceiver-MockRoute/2.0\r\n");
-        headerBuilder.append("Content-Type: ").append(contentType).append("\r\n");
+        headerBuilder.append("Content-Type: ").append(safeContentType).append("\r\n");
         headerBuilder.append("Content-Length: ").append(bodyBytes.length).append("\r\n");
         headerBuilder.append("Connection: close\r\n");
 
@@ -72,9 +74,10 @@ public class MockRoute {
             headerBuilder.append("Access-Control-Allow-Headers: *\r\n");
         }
 
-        if ((statusCode.startsWith("301") || statusCode.startsWith("302") || statusCode.startsWith("307") || statusCode.startsWith("308"))
+        if ((safeStatus.startsWith("301") || safeStatus.startsWith("302") || safeStatus.startsWith("307") || safeStatus.startsWith("308"))
                 && redirectLocation != null && !redirectLocation.trim().isEmpty()) {
-            headerBuilder.append("Location: ").append(redirectLocation.trim()).append("\r\n");
+            String safeLocation = WebhookResponseConfig.stripCrlf(redirectLocation.trim());
+            headerBuilder.append("Location: ").append(safeLocation).append("\r\n");
         }
 
         headerBuilder.append("\r\n");
